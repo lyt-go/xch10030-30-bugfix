@@ -127,6 +127,7 @@
         <div class="dash-section">
           <h3>数字化研究链路</h3>
           <div v-if="digiState === 'loading'" role="status">加载中…</div>
+          <div v-else-if="digiState === 'error'" role="alert" class="error-text">加载失败</div>
           <div v-else>
             <div class="stat-row" style="margin-bottom: 12px">
               <article class="stat-card" style="flex:1">
@@ -134,14 +135,69 @@
                 <strong class="stat-value">{{ digiResearch?.digitize_count ?? 0 }}</strong>
               </article>
               <article class="stat-card" style="flex:1">
-                <span class="stat-label">学术成果</span>
+                <span class="stat-label">关联学术成果</span>
                 <strong class="stat-value">{{ digiResearch?.research_count ?? 0 }}</strong>
               </article>
             </div>
-            <div v-for="chain in (digiResearch?.chains ?? []).slice(0, 5)" :key="chain.digitize?.id ?? ''" class="chain-card" style="font-size:13px">
-              <span>采集: {{ chain.digitize?.['采集方式'] ?? '' }} ({{ chain.digitize?.status ?? '' }})</span>
-              <span v-if="chain.has_research" class="tag" style="float:right">有学术成果</span>
-              <span v-else class="tag muted-tag" style="float:right">无成果</span>
+            <p v-if="(digiWarnings?.length ?? 0) > 0" class="digi-warning" data-testid="digi-warnings">
+              {{ digiWarnings.join('；') }}
+            </p>
+            <div
+              v-for="chain in (digiResearch?.chains ?? []).slice(0, 5)"
+              :key="chain.digitize?.id ?? ''"
+              class="chain-card digi-chain"
+              :data-testid="`digi-chain-${chain.digitize?.['项目号'] ?? chain.digitize?.id ?? ''}`"
+              style="font-size:13px"
+            >
+              <div class="digi-head">
+                <strong>{{ chain.digitize?.['项目号'] ?? ('DIGI-' + String(chain.digitize?.id ?? '')) }}</strong>
+                <span class="muted">采集: {{ chain.digitize?.['采集方式'] ?? '' }} ({{ chain.digitize?.status ?? '' }})</span>
+                <span class="tag muted-tag" style="float:right">关联藏品: {{ chain.digitize?.['关联藏品'] || '（未填）' }}</span>
+              </div>
+              <div v-if="chain.artifact" class="digi-artifact" data-testid="digi-artifact">
+                档案: <strong>{{ chain.artifact?.['藏品编号'] }}</strong>
+                {{ chain.artifact?.['藏品名称'] }}
+                <span class="muted">· {{ chain.artifact?.['收藏单位'] ?? '' }}</span>
+                <span v-if="chain.attribution?.missing_code" class="tag muted-tag">名称匹配</span>
+              </div>
+              <div v-else class="digi-artifact ambiguous" data-testid="digi-artifact-missing">
+                档案未定位
+                <span v-if="chain.attribution?.ambiguous" class="tag muted-tag">同名歧义</span>
+              </div>
+              <div class="digi-research" data-testid="digi-research">
+                <span v-if="chain.has_research" class="tag">有学术成果</span>
+                <span v-else class="tag muted-tag">无成果</span>
+                <span
+                  v-for="item in chain.research"
+                  :key="item.id"
+                  class="digi-research-item"
+                  :data-testid="`digi-research-${item.id}`"
+                >
+                  {{ item['成果标题'] }}（{{ item.status }}）
+                </span>
+              </div>
+              <div v-if="(chain.receipts ?? []).length" class="digi-receipts" data-testid="digi-receipts">
+                <span class="muted">科研用途回执：</span>
+                <span
+                  v-for="item in chain.receipts"
+                  :key="item.id"
+                  :class="['tag', item.status === '已消费' ? 'receipt-consumed' : (item.status === '待核对' ? 'receipt-pending' : '')]"
+                >
+                  #{{ item.id }} {{ item.status }}
+                </span>
+              </div>
+              <p v-for="item in chain.research" :key="'src-' + item.id" class="digi-source" :data-testid="`digi-source-${item.id}`">
+                来源: {{ item['发表刊物'] || '未记录刊物' }} · 归属依据 {{ item['归属依据'] }}
+              </p>
+            </div>
+            <p v-if="(digiResearch?.chains ?? []).length === 0" class="empty-state">暂无数字化研究链路数据</p>
+
+            <div v-if="(digiOrphans?.length ?? 0) > 0" class="digi-orphan" data-testid="digi-orphans">
+              <strong>未归属成果</strong>
+              <div v-for="item in digiOrphans" :key="item.id" class="tiny-row">
+                <span>{{ item['成果标题'] }}（{{ item['关联文物'] }}）</span>
+                <small class="muted">{{ item['歧义'] ? '同名歧义' : (item['当时缺少归属'] ? '当时缺少归属' : '') }}</small>
+              </div>
             </div>
           </div>
         </div>
@@ -178,10 +234,10 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { fetchJson } from '@/api/client'
 
-interface SimpleDict { [key: string]: unknown }
+interface SimpleDict { [key: string]: any }
 
 const health = ref<SimpleDict | null>(null)
 const healthState = ref<'loading' | 'ready' | 'error'>('loading')
@@ -199,6 +255,10 @@ const exhibitState = ref<'loading' | 'ready' | 'error'>('loading')
 
 const digiResearch = ref<SimpleDict | null>(null)
 const digiState = ref<'loading' | 'ready' | 'error'>('loading')
+const digiWarnings = computed<string[]>(() => ((digiResearch.value?.['warnings'] as string[]) ?? []))
+const digiOrphans = computed<Record<string, any>[]>(
+  () => ((digiResearch.value?.['orphan_research'] as Record<string, any>[]) ?? []),
+)
 
 const mgmtData = ref<SimpleDict | null>(null)
 const mgmtState = ref<'loading' | 'ready' | 'error'>('loading')
@@ -337,6 +397,25 @@ onMounted(() => { /* already loaded via Promise.all */ })
   margin-left: 4px;
 }
 .muted-tag { background: #f0f2f5; color: #94a3b8; }
+.receipt-pending { background: #fef3c7; color: #d97706; }
+.receipt-consumed { background: #dcfce7; color: #16a34a; }
+.digi-head { display: flex; align-items: baseline; gap: 8px; }
+.digi-artifact { margin-top: 4px; }
+.digi-artifact.ambiguous { color: #d97706; }
+.digi-research { margin-top: 4px; }
+.digi-research-item { margin-left: 6px; color: var(--muted); }
+.digi-receipts { margin-top: 4px; }
+.digi-source { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+.digi-warning {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  margin: 0 0 8px;
+}
+.digi-orphan { margin-top: 12px; padding-top: 8px; border-top: 1px solid #f0f2f5; }
 .exhibit-details { margin-top: 6px; }
 .muted { color: var(--muted); }
 .mgmt-grid {

@@ -19,6 +19,8 @@ class ActionResult(BaseModel):
     ok: bool
     message: str
     entry: dict[str, Any] | None = None
+    # 回执/归属相关的结构化结果，供前端在不改变原有 {ok, message} 契约的前提下读取。
+    details: dict[str, Any] | None = None
 
 
 class EntryPayload(BaseModel):

@@ -68,3 +68,61 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+export type ResearchReceipt = {
+  id: number
+  status: string
+  项目号?: string
+  藏品编号?: string
+  关联藏品?: string
+  领用单位?: string
+  领用人?: string
+  领用用途?: string
+  出刊材料?: string
+  成果?: number | string
+  归属快照?: Record<string, string>
+  核验时间?: string
+  消费时间?: string
+  备注说明?: string
+}
+
+export async function listResearchReceipts(
+  params: Record<string, string> = {},
+): Promise<ResearchReceipt[]> {
+  const query = new URLSearchParams(params)
+  const response = await request(`/api/cross/research-receipts?${query}`)
+  if (!response.ok) throw new Error('科研用途回执读取失败')
+  const payload = await response.json()
+  return payload.items as ResearchReceipt[]
+}
+
+export async function verifyResearchReceipt(
+  receiptId: number,
+  code: string,
+): Promise<ActionResult> {
+  const response = await request(`/api/cross/research-receipts/${receiptId}/verify`, {
+    method: 'POST',
+    body: JSON.stringify({ values: { 藏品编号: code } }),
+  })
+  return await response.json()
+}
+
+export async function reissueResearchReceipt(
+  receiptId: number,
+  code: string,
+): Promise<ActionResult> {
+  const response = await request(`/api/cross/research-receipts/${receiptId}/reissue`, {
+    method: 'POST',
+    body: JSON.stringify({ values: { 藏品编号: code } }),
+  })
+  return await response.json()
+}
+
+export async function loadPublicationCheck(
+  params: Record<string, string>,
+): Promise<Record<string, unknown>> {
+  const query = new URLSearchParams(params)
+  const response = await request(`/api/cross/publication-check?${query}`)
+  if (!response.ok) throw new Error('归属对照读取失败')
+  return await response.json()
+}

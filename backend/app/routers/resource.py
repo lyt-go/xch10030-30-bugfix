@@ -12,6 +12,8 @@ from fastapi.responses import StreamingResponse
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
 from app.services import cross_module as cross
+from app.services import publication
+from app.services import research_receipt as receipts
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -99,6 +101,8 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
+    if hasattr(service, "run_action_details"):
+        return service.run_action_details(entry_id, payload.action.strip())
     entry, message = service.run_action(entry_id, payload.action.strip())
     return ActionResult(ok=entry is not None, message=message, entry=entry)
 
@@ -134,6 +138,102 @@ def exhibition_chain(exhibit_name: str | None = Query(default=None)) -> dict[str
 def digitize_research_chain(artifact_id: str | None = Query(default=None)) -> dict[str, Any]:
     """数字化研究链路：数字化项目 → 文物 → 学术成果"""
     return cross.digitization_research_chain(artifact_id)
+
+
+# ── 科研用途回执与发表归属 ──────────────────────────────────────────
+
+
+@cross_router.get("/research-receipts")
+def list_research_receipts(
+    artifact_id: str | None = Query(default=None),
+    project: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    research_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """科研用途回执列表：可按藏品编号、项目号、状态或成果筛选。"""
+    items = receipts.receipts_for(
+        artifact_id=artifact_id, project=project, research_id=research_id
+    )
+    if status:
+        items = [item for item in items if item.get("status") == status]
+    return {"items": items, "total": len(items)}
+
+
+@cross_router.get("/research-receipts/{receipt_id}")
+def get_research_receipt(receipt_id: int) -> dict[str, Any]:
+    receipt = receipts.get_receipt(receipt_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"科研用途回执 {receipt_id} 不存在")
+    return receipts.receipt_summary(receipt)
+
+
+@cross_router.post("/research-receipts")
+def create_research_receipt(payload: EntryPayload) -> ActionResult:
+    receipt, message = receipts.create_receipt(payload.values)
+    return ActionResult(
+        ok=receipt is not None, message=message,
+        entry=receipts.receipt_summary(receipt) if receipt else None,
+    )
+
+
+@cross_router.post("/research-receipts/{receipt_id}/verify")
+def verify_research_receipt(receipt_id: int, payload: EntryPayload) -> ActionResult:
+    """按藏品编号核对回执归属；同名藏品有歧义时必须补明确编号。"""
+    receipt, message = receipts.verify_receipt(receipt_id, payload.values)
+    return ActionResult(
+        ok=receipt is not None, message=message,
+        entry=receipts.receipt_summary(receipt) if receipt else None,
+    )
+
+
+@cross_router.post("/research-receipts/{receipt_id}/reissue")
+def reissue_research_receipt(receipt_id: int, payload: EntryPayload) -> ActionResult:
+    """为已核销/作废回执补办可继续交稿的新回执，旧凭据保留。"""
+    receipt, message = receipts.reissue_receipt(receipt_id, payload.values)
+    return ActionResult(
+        ok=receipt is not None, message=message,
+        entry=receipts.receipt_summary(receipt) if receipt else None,
+    )
+
+
+@cross_router.post("/research-receipts/{receipt_id}/void")
+def void_research_receipt(receipt_id: int, payload: EntryPayload) -> ActionResult:
+    receipt, message = receipts.void_receipt(receipt_id, payload.remark or "")
+    return ActionResult(
+        ok=receipt is not None, message=message,
+        entry=receipts.receipt_summary(receipt) if receipt else None,
+    )
+
+
+@cross_router.get("/publication-check")
+def publication_check(
+    research_id: int | None = Query(default=None),
+    receipt_id: int | None = Query(default=None),
+    artifact_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """编号核定期间的对照：采集列表、成果实际归属、还可办理的动作。"""
+    return publication.publication_check(
+        research_id=research_id, receipt_id=receipt_id, artifact_id=artifact_id
+    )
+
+
+@cross_router.get("/publication-provenance")
+def publication_provenance(
+    material: str | None = Query(default=None),
+    title: str | None = Query(default=None),
+    research_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """按原出刊材料回查已发表文章采用过的项目和当时缺少归属的事实。"""
+    return publication.publication_provenance(
+        material=material, title=title, research_id=research_id
+    )
+
+
+@cross_router.post("/attribution-correction")
+def attribution_correction(payload: EntryPayload) -> ActionResult:
+    """接收迟到的归属更正；已发表成果只追加记录，不改写来源快照。"""
+    entry, message = publication.attribution_correction(payload.values)
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
 
 
 @cross_router.get("/management")

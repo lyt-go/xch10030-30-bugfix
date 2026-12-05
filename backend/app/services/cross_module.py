@@ -11,6 +11,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.identity import (
+    _contains_code,
+    artifact_catalog,
+    artifact_identity,
+    candidate_summary,
+    project_code,
+    resolve_artifact,
+)
 from app.store import store
 
 
@@ -283,74 +291,198 @@ def exhibition_chain(exhibit_name: str | None = None) -> dict[str, Any]:
 # ── 数字化研究链路 ───────────────────────────────────────────────
 
 
-def digitization_research_chain(artifact_id: str | None = None) -> dict[str, Any]:
-    """数字化研究链路：数字化项目 → 文物 → 学术成果。"""
-    result: dict[str, Any] = {
-        "digitize_count": 0,
-        "research_count": 0,
-        "chains": [],
+def _research_attribution(
+    row: dict[str, Any], catalog: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """按编号优先的方式判断学术成果实际归属，避免同名藏品互相借用成果。
+
+    已发表旧稿如果当前引用因同名而歧义，仍以发表时保留的来源凭据/已核销回执里的
+    明确藏品编号为准；来源凭据不因后来的归属更正而丢失。
+    """
+    resolved = resolve_artifact(row.get("关联文物"), catalog)
+    artifact = resolved["artifact"]
+    matched_by = resolved["matched_by"]
+    ambiguous = resolved["ambiguous"]
+    from_provenance = False
+
+    if artifact is None or ambiguous:
+        provenance_code = str((row.get("归属快照") or {}).get("藏品编号") or "")
+        if not provenance_code:
+            consumed = next(
+                (
+                    receipt for receipt in store.rows("research_receipt")
+                    if str(receipt.get("成果")) == str(row.get("id"))
+                    and receipt.get("status") == "已消费"
+                    and receipt.get("藏品编号")
+                ),
+                None,
+            )
+            provenance_code = str((consumed or {}).get("藏品编号") or "")
+        if provenance_code:
+            provenance = resolve_artifact(provenance_code, catalog)
+            if provenance["artifact"] is not None:
+                artifact = provenance["artifact"]
+                matched_by = "来源凭据"
+                ambiguous = False
+                from_provenance = True
+
+    missing_code = not any(
+        str(a.get("藏品编号") or "") in str(row.get("关联文物") or "")
+        for a in catalog
+    )
+    return {
+        "reference": resolved["reference"],
+        "artifact": artifact,
+        "matched_by": matched_by,
+        "ambiguous": ambiguous,
+        "candidates": resolved["candidates"],
+        # 关联时没有写明藏品编号，只凭名称/当时缺归属：作为已发表旧稿的来源事实保留。
+        "missing_code": missing_code,
+        "from_provenance": from_provenance,
     }
 
-    digi_rows = _rows("digitize_project")
+
+def digitization_research_chain(artifact_id: str | None = None) -> dict[str, Any]:
+    """数字化研究链路：数字化项目 → 藏品档案 → 学术成果。
+
+    根因修复：优先用采集项目「关联藏品」里的藏品编号定位档案。编号明确时只认
+    该编号记录；仅写名称且存在同名藏品时判为歧义，不借用同名另一藏品的成果。
+    """
+    catalog = artifact_catalog()
+    projects = _rows("digitize_project")
+    research_rows = _rows("research_pub")
+    receipts = _rows("research_receipt")
+
+    # 先逐条把采集任务解析到档案，再按调用方给的藏品编号筛选。
+    resolved_projects: list[dict[str, Any]] = []
+    for digi in projects:
+        resolution = resolve_artifact(digi.get("关联藏品"), catalog)
+        resolved_projects.append({"digitize": digi, "resolution": resolution})
+
     if artifact_id:
-        digi_rows = [d for d in digi_rows if artifact_id in str(d.get("关联藏品", ""))]
+        reference = str(artifact_id)
+        numeric = reference.isdigit()
 
-    result["digitize_count"] = len(digi_rows)
+        def matches_target(item: dict[str, Any]) -> bool:
+            artifact = item["resolution"]["artifact"]
+            digi_ref = str(item["digitize"].get("关联藏品", ""))
+            if artifact is not None:
+                if str(artifact.get("藏品编号")) == reference:
+                    return True
+                if numeric and str(artifact.get("id")) == reference:
+                    return True
+            # 名称歧义时，候选里包含目标编号仍要带出来，由看板显示歧义警告而不是静默隐藏。
+            if item["resolution"]["ambiguous"]:
+                return any(
+                    str(candidate.get("藏品编号")) == reference
+                    or (numeric and str(candidate.get("id")) == reference)
+                    for candidate in item["resolution"]["candidates"]
+                )
+            return _contains_code(digi_ref, reference)
 
-    art_by_name: dict[str, dict[str, Any]] = {}
-    for a in _rows("artifact_register"):
-        key = a.get("藏品名称", "") or a.get("藏品编号", "")
-        if key:
-            art_by_name.setdefault(key, a)
+        resolved_projects = [item for item in resolved_projects if matches_target(item)]
 
-    research_by_art: dict[str, list[dict[str, Any]]] = {}
-    for r in _rows("research_pub"):
-        ref = r.get("关联文物", "")
-        for key in art_by_name:
-            if key in ref:
-                research_by_art.setdefault(key, []).append({
-                    "id": r["id"], "成果标题": r.get("成果标题"),
-                    "研究领域": r.get("研究领域"), "发表刊物": r.get("发表刊物"),
-                    "status": r.get("status"),
-                })
-                break
+    chains: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    linked_research_ids: set[int] = set()
 
-    for digi in digi_rows[:20]:
-        ref = digi.get("关联藏品", "")
-        artifact = None
-        for key, art in art_by_name.items():
-            if key in ref:
-                artifact = art
-                break
+    for item in resolved_projects[:20]:
+        digi = item["digitize"]
+        resolution = item["resolution"]
+        artifact = resolution["artifact"]
+        code = project_code(digi)
+        research: list[dict[str, Any]] = []
+
+        if artifact is not None:
+            art_id = artifact.get("id")
+            for row in research_rows:
+                attribution = _research_attribution(row, catalog)
+                linked = attribution["artifact"]
+                if linked is not None and linked.get("id") == art_id and not attribution["ambiguous"]:
+                    linked_research_ids.add(int(row["id"]))
+                    research.append({
+                        "id": row["id"], "成果标题": row.get("成果标题"),
+                        "研究领域": row.get("研究领域"), "作者": row.get("作者"),
+                        "发表刊物": row.get("发表刊物"), "发表时间": row.get("发表时间"),
+                        "status": row.get("status"),
+                        "归属依据": attribution["matched_by"],
+                        "归属": artifact_identity(linked),
+                        "来源备注": row.get("备注说明"),
+                    })
+        elif resolution["ambiguous"]:
+            warnings.append(
+                f"采集任务 {code} 的关联藏品「{resolution['reference']}」对应多件同名藏品，"
+                f"无法确定档案：{candidate_summary(resolution['candidates'])}；"
+                "请补充藏品编号后再核对科研用途回执。"
+            )
+        else:
+            warnings.append(
+                f"采集任务 {code} 的关联藏品「{resolution['reference'] or '（空）'}」"
+                "无法定位藏品档案，且没有可用藏品编号。"
+            )
+
+        project_receipts = [
+            {
+                "id": receipt["id"], "status": receipt.get("status"),
+                "项目号": receipt.get("项目号"), "藏品编号": receipt.get("藏品编号"),
+                "领用人": receipt.get("领用人"), "出刊材料": receipt.get("出刊材料"),
+                "成果": receipt.get("成果"), "核验时间": receipt.get("核验时间"),
+                "消费时间": receipt.get("消费时间"),
+            }
+            for receipt in receipts
+            if _contains_code(str(receipt.get("项目号")), code)
+            or (
+                artifact is not None
+                and _contains_code(str(receipt.get("藏品编号")), str(artifact.get("藏品编号") or ""))
+            )
+        ]
 
         chain_data: dict[str, Any] = {
-            "digitize": {"id": digi["id"], "采集方式": digi.get("采集方式"),
-                         "数据格式": digi.get("数据格式"), "status": digi.get("status")},
-            "artifact": {"id": artifact["id"] if artifact else "?", "藏品名称": artifact.get("藏品名称", ref) if artifact else ref,
-                         "藏品编号": artifact.get("藏品编号", "?") if artifact else "?"} if artifact else None,
-            "research": [],
+            "digitize": {
+                "id": digi["id"], "项目号": code,
+                "关联藏品": digi.get("关联藏品"),
+                "采集方式": digi.get("采集方式"), "分辨率": digi.get("分辨率"),
+                "数据格式": digi.get("数据格式"), "status": digi.get("status"),
+            },
+            "artifact": artifact_identity(artifact) if artifact else None,
+            "attribution": {
+                "matched_by": resolution["matched_by"],
+                "ambiguous": resolution["ambiguous"],
+                "reference": resolution["reference"],
+                "candidates": resolution["candidates"],
+                "missing_code": resolution["matched_by"] != "藏品编号",
+            },
+            "research": research,
+            "receipts": project_receipts,
+            "has_artifact": artifact is not None,
+            "has_research": len(research) > 0,
         }
+        chains.append(chain_data)
 
-        # 查找关联学术成果
-        if artifact:
-            art_name = artifact.get("藏品名称", "")
-            art_code = artifact.get("藏品编号", "")
-            for r in _rows("research_pub"):
-                r_ref = r.get("关联文物", "")
-                if art_name in r_ref or art_code in r_ref:
-                    chain_data["research"].append({
-                        "id": r["id"], "成果标题": r.get("成果标题"),
-                        "研究领域": r.get("研究领域"), "status": r.get("status"),
-                    })
+    # 尚未归属到任一采集任务的成果（编号歧义或只有名称）单独列出，避免静默丢失。
+    orphan_research: list[dict[str, Any]] = []
+    for row in research_rows:
+        if int(row["id"]) in linked_research_ids:
+            continue
+        attribution = _research_attribution(row, catalog)
+        orphan_research.append({
+            "id": row["id"], "成果标题": row.get("成果标题"),
+            "关联文物": row.get("关联文物"), "status": row.get("status"),
+            "归属": artifact_identity(attribution["artifact"]) if attribution["artifact"] else None,
+            "歧义": attribution["ambiguous"],
+            "候选": attribution["candidates"],
+            "当时缺少归属": attribution["missing_code"],
+        })
 
-        chain_data["has_research"] = len(chain_data["research"]) > 0
-        result["chains"].append(chain_data)
-
-    result["research_count"] = len(_rows("research_pub"))
-    result["total_chains"] = len(result["chains"])
-    return result
-
-
+    return {
+        "digitize_count": len(resolved_projects),
+        "research_count": len(linked_research_ids),
+        "total_research_count": len(research_rows),
+        "chains": chains,
+        "orphan_research": orphan_research,
+        "warnings": warnings,
+        "total_chains": len(chains),
+    }
 # ── 综合管理链路 ──────────────────────────────────────────────────
 
 

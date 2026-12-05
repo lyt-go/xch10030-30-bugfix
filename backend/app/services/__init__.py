@@ -45,3 +45,7 @@ SERVICES: dict[str, BaseModuleService] = {
 
 def service_for(module: str) -> BaseModuleService | None:
     return SERVICES.get(module)
+
+
+# 科研用途回执不属于 18 个业务模块，但需要和学术成果发表动作在同一事务内核销。
+INTERNAL_MODULES = ("research_receipt",)
